@@ -411,6 +411,14 @@ object DioxusFirebaseAuthHost {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             return err("native", "Firebase Auth waits must not run on the main looper; use spawn_blocking")
         }
+        try {
+            Tasks.await(user.delete(), TASK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            return ok()
+        } catch (t: Throwable) {
+            if (!requiresRecentLogin(t)) {
+                return mapThrowable(t)
+            }
+        }
         val activity = requireActivity() ?: return err("unavailable", "Activity required for Apple sign-in")
         return awaitTask({
             val result = Tasks.await(

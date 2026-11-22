@@ -278,7 +278,7 @@ public class DioxusFirebaseAuthHost: NSObject {
         case "google.com":
             return googleDelete()
         case "apple.com":
-            return appleFlow(.reauthDelete)
+            return appleDelete()
         default:
             return err("invalid-argument", "provider_id must be google.com or apple.com")
         }
@@ -456,6 +456,26 @@ public class DioxusFirebaseAuthHost: NSObject {
                 }
             }
         }
+    }
+
+    /// Delete right away. The Apple sheet opens only when Firebase wants a
+    /// recent sign-in, because that sheet is another Sign in with Apple.
+    private static func appleDelete() -> String {
+        if Thread.isMainThread {
+            return err("native", "Firebase Auth waits must not run on the main thread; use spawn_blocking")
+        }
+        guard let user = auth.currentUser else {
+            return err("no-current-user", "No user currently signed in.")
+        }
+        let first = awaitReply { finish in
+            user.delete { error in
+                finish(error.map(mapError) ?? ok())
+            }
+        }
+        guard first.hasPrefix("ERR\(unit)requires-recent-login\(unit)") else {
+            return first
+        }
+        return appleFlow(.reauthDelete)
     }
 
     /// FlutterFire iOS `signInWithProvider(AppleAuthProvider)` is this path, not
