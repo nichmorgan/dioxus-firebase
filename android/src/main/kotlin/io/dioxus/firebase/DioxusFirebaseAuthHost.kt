@@ -1,5 +1,6 @@
 package io.dioxus.firebase
 
+import android.accounts.Account
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -17,6 +18,12 @@ import androidx.credentials.exceptions.ClearCredentialException
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialException
 import androidx.credentials.exceptions.NoCredentialException
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.common.Scopes
+import com.google.android.gms.common.api.Scope
 import com.google.android.gms.tasks.Task
 import com.google.android.gms.tasks.Tasks
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
@@ -304,7 +311,7 @@ object DioxusFirebaseAuthHost {
             .setScopes(listOf("email", "name"))
             .build()
 
-    /** Delete right away; open a sheet only when Firebase wants a recent sign-in. */
+    /** Delete right away. A stored Google session is reused before any sheet. */
     private fun reauthenticateWithGoogleAndDelete(user: FirebaseUser): String {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             return err("native", "Firebase Auth waits must not run on the main looper; use spawn_blocking")
@@ -317,6 +324,23 @@ object DioxusFirebaseAuthHost {
                 return mapThrowable(t)
             }
         }
+        val activity = requireActivity()
+            ?: return err("unavailable", "Activity required for Google sign-in")
+        val email = user.providerData.firstOrNull { it.providerId == "google.com" }?.email
+        val restored = restoredGoogleIdToken(activity, googleWebClientId, email)
+        if (!restored.isNullOrBlank()) {
+            try {
+                Tasks.await(
+                    user.reauthenticate(GoogleAuthProvider.getCredential(restored, null)),
+                    TASK_TIMEOUT_SECONDS,
+                    TimeUnit.SECONDS,
+                )
+                Tasks.await(user.delete(), TASK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                return ok()
+            } catch (_: Throwable) {
+                // Stored session could not reauthenticate. The sheet is next.
+            }
+        }
         val credential = when (val result = pickGoogleIdToken(reauth = true)) {
             is CredentialResult.Ok -> GoogleAuthProvider.getCredential(result.idToken, null)
             is CredentialResult.Err -> return result.reply
@@ -325,6 +349,53 @@ object DioxusFirebaseAuthHost {
             Tasks.await(user.reauthenticate(credential), TASK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             user.delete()
         }) { ok() }
+    }
+
+    /**
+     * ID token from a Google session already stored on the device.
+     * Neither call launches a chooser. A pending authorization is ignored.
+     */
+    private fun restoredGoogleIdToken(activity: Activity, serverClientId: String, email: String?): String? {
+        if (serverClientId.isBlank()) return null
+        val options = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+            .requestIdToken(serverClientId)
+            .requestEmail()
+            .build()
+        try {
+            val account = Tasks.await(
+                GoogleSignIn.getClient(activity, options).silentSignIn(),
+                TASK_TIMEOUT_SECONDS,
+                TimeUnit.SECONDS,
+            )
+            val token = account?.idToken
+            val match = email.isNullOrBlank() || account?.email?.equals(email, ignoreCase = true) == true
+            if (!token.isNullOrBlank() && match) return token
+        } catch (_: Throwable) {
+            // No stored Google Sign-In session. Try the authorization grant next.
+        }
+        return authorizationIdToken(activity, email)
+    }
+
+    private fun authorizationIdToken(activity: Activity, email: String?): String? {
+        return try {
+            val scopes = listOf(Scope(Scopes.OPEN_ID), Scope(Scopes.EMAIL), Scope(Scopes.PROFILE))
+            val builder = AuthorizationRequest.builder().setRequestedScopes(scopes)
+            if (!email.isNullOrBlank()) {
+                builder.setAccount(Account(email, "com.google"))
+            }
+            val result = Tasks.await(
+                Identity.getAuthorizationClient(activity).authorize(builder.build()),
+                TASK_TIMEOUT_SECONDS,
+                TimeUnit.SECONDS,
+            )
+            if (result.hasResolution()) {
+                null
+            } else {
+                result.toGoogleSignInAccount()?.idToken?.takeIf { it.isNotBlank() }
+            }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun requiresRecentLogin(t: Throwable): Boolean {
