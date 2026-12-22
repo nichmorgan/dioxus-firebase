@@ -51,6 +51,9 @@ pub fn initialize_app(options: FirebaseOptions) -> Result<(), FirebaseError> {
         .and_then(|()| native::initialize_app(&options));
     if result.is_err() {
         INITIALIZED.store(false, Ordering::Release);
+    } else {
+        // Apply timeouts the app set before init (or the defaults).
+        let _ = crate::timeout::push_to_host();
     }
     result
 }

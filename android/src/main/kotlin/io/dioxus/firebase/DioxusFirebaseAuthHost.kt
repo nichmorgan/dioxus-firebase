@@ -45,6 +45,7 @@ import java.lang.ref.WeakReference
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -64,7 +65,13 @@ import java.util.concurrent.atomic.AtomicReference
 object DioxusFirebaseAuthHost {
     private const val UNIT = '\u001f'
     /** Custom Tabs / Apple sheets need longer than email password ops. */
-    private const val TASK_TIMEOUT_SECONDS = 300L
+    private const val DEFAULT_INTERACTION_TIMEOUT_SECONDS = 120L // sheet / Custom Tab
+    private const val DEFAULT_NETWORK_TIMEOUT_SECONDS = 30L      // Firebase calls
+    private const val MAIN_THREAD_TIMEOUT_SECONDS = 30L          // runOnMainSync
+    @Volatile
+    private var interactionTimeoutSeconds = DEFAULT_INTERACTION_TIMEOUT_SECONDS
+    @Volatile
+    private var networkTimeoutSeconds = DEFAULT_NETWORK_TIMEOUT_SECONDS
     private val subscribed = AtomicBoolean(false)
     private val activityRef = AtomicReference<WeakReference<Activity>?>(null)
     @Volatile
@@ -117,6 +124,13 @@ object DioxusFirebaseAuthHost {
             auth // Ensure instance initialized
             ok()
         }
+    }
+
+    @JvmStatic
+    fun setAuthTimeouts(interactionSeconds: Long, networkSeconds: Long): String = safeCall {
+        interactionTimeoutSeconds = interactionSeconds.coerceIn(1L, 600L)
+        networkTimeoutSeconds = networkSeconds.coerceIn(1L, 600L)
+        ok()
     }
 
     @JvmStatic
@@ -201,7 +215,7 @@ object DioxusFirebaseAuthHost {
     fun reloadCurrentUser(): String {
         val user = auth.currentUser ?: return ok()
         return awaitTask({
-            Tasks.await(user.reload(), TASK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            Tasks.await(user.reload(), networkTimeoutSeconds, TimeUnit.SECONDS)
             user.getIdToken(true)
         }) { okUser(auth.currentUser) }
     }
@@ -300,7 +314,7 @@ object DioxusFirebaseAuthHost {
             }
             // The Custom Tab link finishes in GenericIdpActivity and can leave
             // currentUser without apple.com in providerData until a reload.
-            awaitAuthResult(task, reloadUser = link)
+            awaitAuthResult(task, timeoutSeconds = interactionTimeoutSeconds, reloadUser = link)
         } catch (t: Throwable) {
             mapThrowable(t)
         }
@@ -317,7 +331,7 @@ object DioxusFirebaseAuthHost {
             return err("native", "Firebase Auth waits must not run on the main looper; use spawn_blocking")
         }
         try {
-            Tasks.await(user.delete(), TASK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            Tasks.await(user.delete(), networkTimeoutSeconds, TimeUnit.SECONDS)
             return ok()
         } catch (t: Throwable) {
             if (!requiresRecentLogin(t)) {
@@ -332,10 +346,10 @@ object DioxusFirebaseAuthHost {
             try {
                 Tasks.await(
                     user.reauthenticate(GoogleAuthProvider.getCredential(restored, null)),
-                    TASK_TIMEOUT_SECONDS,
+                    networkTimeoutSeconds,
                     TimeUnit.SECONDS,
                 )
-                Tasks.await(user.delete(), TASK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                Tasks.await(user.delete(), networkTimeoutSeconds, TimeUnit.SECONDS)
                 return ok()
             } catch (_: Throwable) {
                 // Stored session could not reauthenticate. The sheet is next.
@@ -346,7 +360,7 @@ object DioxusFirebaseAuthHost {
             is CredentialResult.Err -> return result.reply
         }
         return awaitTask({
-            Tasks.await(user.reauthenticate(credential), TASK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            Tasks.await(user.reauthenticate(credential), networkTimeoutSeconds, TimeUnit.SECONDS)
             user.delete()
         }) { ok() }
     }
@@ -364,7 +378,7 @@ object DioxusFirebaseAuthHost {
         try {
             val account = Tasks.await(
                 GoogleSignIn.getClient(activity, options).silentSignIn(),
-                TASK_TIMEOUT_SECONDS,
+                networkTimeoutSeconds,
                 TimeUnit.SECONDS,
             )
             val token = account?.idToken
@@ -385,7 +399,7 @@ object DioxusFirebaseAuthHost {
             }
             val result = Tasks.await(
                 Identity.getAuthorizationClient(activity).authorize(builder.build()),
-                TASK_TIMEOUT_SECONDS,
+                networkTimeoutSeconds,
                 TimeUnit.SECONDS,
             )
             if (result.hasResolution()) {
@@ -412,7 +426,7 @@ object DioxusFirebaseAuthHost {
             return err("native", "Firebase Auth waits must not run on the main looper; use spawn_blocking")
         }
         try {
-            Tasks.await(user.delete(), TASK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            Tasks.await(user.delete(), networkTimeoutSeconds, TimeUnit.SECONDS)
             return ok()
         } catch (t: Throwable) {
             if (!requiresRecentLogin(t)) {
@@ -423,13 +437,13 @@ object DioxusFirebaseAuthHost {
         return awaitTask({
             val result = Tasks.await(
                 user.startActivityForReauthenticateWithProvider(activity, appleProvider()),
-                TASK_TIMEOUT_SECONDS,
+                interactionTimeoutSeconds,
                 TimeUnit.SECONDS,
             )
             val accessToken = (result.credential as? OAuthCredential)?.accessToken
             if (!accessToken.isNullOrBlank()) {
                 try {
-                    Tasks.await(auth.revokeAccessToken(accessToken), TASK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                    Tasks.await(auth.revokeAccessToken(accessToken), networkTimeoutSeconds, TimeUnit.SECONDS)
                 } catch (_: Throwable) {
                     // A failed revoke must not keep an account the user asked to delete.
                 }
@@ -459,7 +473,7 @@ object DioxusFirebaseAuthHost {
                     }
                 },
             )
-            latch.await(TASK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            latch.await(networkTimeoutSeconds, TimeUnit.SECONDS)
         } catch (_: Throwable) {
             // Ignore — Firebase sign-out already succeeded.
         } finally {
@@ -477,13 +491,17 @@ object DioxusFirebaseAuthHost {
     }
 
     /** Await an AuthResult task. Link collisions surface as Firebase wire codes. */
-    private fun awaitAuthResult(task: Task<AuthResult>, reloadUser: Boolean = false): String {
+    private fun awaitAuthResult(
+        task: Task<AuthResult>,
+        timeoutSeconds: Long = networkTimeoutSeconds,
+        reloadUser: Boolean = false,
+    ): String {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             return err("native", "Firebase Auth waits must not run on the main looper; use spawn_blocking")
         }
         return try {
             finalizeAuthUser(
-                Tasks.await(task, TASK_TIMEOUT_SECONDS, TimeUnit.SECONDS),
+                Tasks.await(task, timeoutSeconds, TimeUnit.SECONDS),
                 reloadUser,
             )
         } catch (t: Throwable) {
@@ -507,10 +525,10 @@ object DioxusFirebaseAuthHost {
                     user.updateProfile(
                         UserProfileChangeRequest.Builder().setDisplayName(profileName).build(),
                     ),
-                    TASK_TIMEOUT_SECONDS,
+                    networkTimeoutSeconds,
                     TimeUnit.SECONDS,
                 )
-                Tasks.await(user.reload(), TASK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                Tasks.await(user.reload(), networkTimeoutSeconds, TimeUnit.SECONDS)
                 reloaded = true
             } catch (_: Throwable) {
                 // Best-effort; still return the signed-in user.
@@ -519,7 +537,7 @@ object DioxusFirebaseAuthHost {
         val current = auth.currentUser ?: user
         if (reloadUser && !reloaded) {
             try {
-                Tasks.await(current.reload(), TASK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                Tasks.await(current.reload(), networkTimeoutSeconds, TimeUnit.SECONDS)
             } catch (_: Throwable) {
                 // Best-effort; the link already succeeded.
             }
@@ -567,6 +585,7 @@ object DioxusFirebaseAuthHost {
         val parts = errReply.split('\u001f')
         if (parts.size < 3 || parts[0] != "ERR") return false
         if (parts[1] == "canceled") return false
+        if (parts[1] == "timeout") return false
         val message = parts[2]
         return message.contains("Cannot find a matching credential", ignoreCase = true) ||
             message.contains("No credentials available", ignoreCase = true) ||
@@ -578,43 +597,43 @@ object DioxusFirebaseAuthHost {
         val latch = CountDownLatch(1)
         val result = AtomicReference<CredentialResult>()
         val manager = CredentialManager.create(activity)
-        val executor = Executors.newSingleThreadExecutor()
-        try {
-            manager.getCredentialAsync(
-                activity,
-                request,
-                CancellationSignal(),
-                executor,
-                object : CredentialManagerCallback<GetCredentialResponse, GetCredentialException> {
-                    override fun onResult(response: GetCredentialResponse) {
-                        result.set(parseGoogleCredentialResponse(response))
-                        latch.countDown()
-                    }
+        val cancellation = CancellationSignal()
+        // The callbacks only set a reference and count down, so running inline is safe
+        // and a late callback after a timeout cannot hit a shut-down executor.
+        val executor = java.util.concurrent.Executor { it.run() }
+        manager.getCredentialAsync(
+            activity,
+            request,
+            cancellation,
+            executor,
+            object : CredentialManagerCallback<GetCredentialResponse, GetCredentialException> {
+                override fun onResult(response: GetCredentialResponse) {
+                    result.set(parseGoogleCredentialResponse(response))
+                    latch.countDown()
+                }
 
-                    override fun onError(e: GetCredentialException) {
-                        result.set(
-                            CredentialResult.Err(
-                                when (e) {
-                                    is GetCredentialCancellationException ->
-                                        err("canceled", e.message ?: "user canceled Google sign-in")
-                                    is NoCredentialException ->
-                                        err("unavailable", e.message ?: "No credentials available")
-                                    else -> err("unavailable", e.message ?: e.toString())
-                                },
-                            ),
-                        )
-                        latch.countDown()
-                    }
-                },
-            )
-            if (!latch.await(TASK_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                return CredentialResult.Err(err("native", "timeout waiting for Google credential"))
-            }
-            return result.get()
-                ?: CredentialResult.Err(err("native", "Google credential result missing"))
-        } finally {
-            executor.shutdown()
+                override fun onError(e: GetCredentialException) {
+                    result.set(
+                        CredentialResult.Err(
+                            when (e) {
+                                is GetCredentialCancellationException ->
+                                    err("canceled", e.message ?: "user canceled Google sign-in")
+                                is NoCredentialException ->
+                                    err("unavailable", e.message ?: "No credentials available")
+                                else -> err("unavailable", e.message ?: e.toString())
+                            },
+                        ),
+                    )
+                    latch.countDown()
+                }
+            },
+        )
+        if (!latch.await(interactionTimeoutSeconds, TimeUnit.SECONDS)) {
+            cancellation.cancel() // closes the Credential Manager bottom sheet
+            return CredentialResult.Err(err("timeout", "Auth operation timed out"))
         }
+        return result.get()
+            ?: CredentialResult.Err(err("native", "Google credential result missing"))
     }
 
     private fun parseGoogleCredentialResponse(response: GetCredentialResponse): CredentialResult {
@@ -639,12 +658,16 @@ object DioxusFirebaseAuthHost {
 
     // --- Helpers: Task & Threading ---
 
-    private fun <T> awaitTask(block: () -> Task<T>, onSuccess: (T) -> String): String {
+    private fun <T> awaitTask(
+        block: () -> Task<T>,
+        timeoutSeconds: Long = networkTimeoutSeconds,
+        onSuccess: (T) -> String,
+    ): String {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             return err("native", "Firebase Auth waits must not run on the main looper; use spawn_blocking")
         }
         return try {
-            onSuccess(Tasks.await(block(), TASK_TIMEOUT_SECONDS, TimeUnit.SECONDS))
+            onSuccess(Tasks.await(block(), timeoutSeconds, TimeUnit.SECONDS))
         } catch (t: Throwable) {
             mapThrowable(t)
         }
@@ -673,7 +696,7 @@ object DioxusFirebaseAuthHost {
             }
         }
 
-        if (!latch.await(TASK_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+        if (!latch.await(MAIN_THREAD_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
             throw IllegalStateException("timed out waiting for main looper")
         }
         error.get()?.let { throw it }
@@ -723,7 +746,7 @@ object DioxusFirebaseAuthHost {
         }
         val request = builder.build()
         return awaitTask({
-            Tasks.await(user.updateProfile(request), TASK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            Tasks.await(user.updateProfile(request), networkTimeoutSeconds, TimeUnit.SECONDS)
             user.reload()
         }) { ok() }
     }
@@ -737,6 +760,9 @@ object DioxusFirebaseAuthHost {
     private fun mapThrowable(t: Throwable): String {
         var cur: Throwable? = t
         while (cur != null) {
+            if (cur is TimeoutException) {
+                return err("timeout", "Auth operation timed out")
+            }
             if (cur is FirebaseAuthException) {
                 return err(toWireCode(cur.errorCode), cur.message ?: cur.errorCode)
             }

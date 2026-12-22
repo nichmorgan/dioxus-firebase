@@ -197,6 +197,27 @@ pub(crate) fn use_auth_emulator(host_name: &str, port: u16) -> Result<(), Fireba
     })
 }
 
+pub(crate) fn set_auth_timeouts(
+    interaction_secs: u64,
+    network_secs: u64,
+) -> Result<(), FirebaseError> {
+    with_host(|env, host, _| {
+        let reply = env
+            .call_static_method(
+                host,
+                jni_str!("setAuthTimeouts"),
+                jni_sig!("(JJ)Ljava/lang/String;"),
+                &[
+                    JValue::Long(interaction_secs as i64),
+                    JValue::Long(network_secs as i64),
+                ],
+            )
+            .map_err(|e| map_exception(env, e, "DioxusFirebaseAuthHost.setAuthTimeouts"))?
+            .l()?;
+        map_string_reply(env, reply, parse_void)
+    })
+}
+
 pub(crate) fn auth_state_changes() -> Result<(), FirebaseError> {
     with_host(|env, host, _| {
         register_auth_callback(env, host)?;
@@ -662,6 +683,10 @@ mod tests {
         ));
         assert!(matches!(
             delete_current_user("google.com").unwrap_err(),
+            FirebaseError::HostMissing(_)
+        ));
+        assert!(matches!(
+            set_auth_timeouts(120, 30).unwrap_err(),
             FirebaseError::HostMissing(_)
         ));
     }

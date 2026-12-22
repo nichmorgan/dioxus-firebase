@@ -117,3 +117,10 @@ pub(crate) fn reload_current_user() -> Result<Option<User>, FirebaseError> {
 pub(crate) fn delete_current_user(provider_id: &str) -> Result<(), FirebaseError> {
     native_call!(delete_current_user(provider_id))
 }
+
+pub(crate) fn set_auth_timeouts(
+    interaction_secs: u64,
+    network_secs: u64,
+) -> Result<(), FirebaseError> {
+    native_call!(set_auth_timeouts(interaction_secs, network_secs))
+}

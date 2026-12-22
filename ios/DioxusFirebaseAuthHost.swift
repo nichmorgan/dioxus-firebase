@@ -24,8 +24,24 @@ import GoogleSignIn
 @objc(DioxusFirebaseAuthHost)
 public class DioxusFirebaseAuthHost: NSObject {
     private static let unit: Character = "\u{1f}"
+    /// Only for `runOnMainSync` (app init hops to the main thread).
+    private static let mainThreadTimeout: TimeInterval = 30
+    private static let timeoutLock = NSLock()
     /// Custom Tabs / Apple sheets need longer than email password ops.
-    private static let waitTimeout: TimeInterval = 300
+    private static var interactionTimeout: TimeInterval = 120
+    /// Firebase calls without a sheet.
+    private static var networkTimeout: TimeInterval = 30
+
+    private static func interactionTimeoutValue() -> TimeInterval {
+        timeoutLock.lock(); defer { timeoutLock.unlock() }
+        return interactionTimeout
+    }
+
+    private static func networkTimeoutValue() -> TimeInterval {
+        timeoutLock.lock(); defer { timeoutLock.unlock() }
+        return networkTimeout
+    }
+
     private static let subscribeLock = NSLock()
     private static var authListenerHandle: AuthStateDidChangeListenerHandle?
     private static var rustCallback: (@convention(c) (UnsafePointer<CChar>?) -> Void)?
@@ -88,6 +104,17 @@ public class DioxusFirebaseAuthHost: NSObject {
         } catch {
             return mapError(error)
         }
+    }
+
+    /// Wait limits in whole seconds: `interaction` covers the system sheet,
+    /// `network` covers Firebase calls without a sheet. Both are clamped to 1...600.
+    @objc(setAuthTimeoutsWithInteraction:network:)
+    public static func setAuthTimeouts(interaction: UInt32, network: UInt32) -> String {
+        timeoutLock.lock()
+        interactionTimeout = TimeInterval(min(max(interaction, 1), 600))
+        networkTimeout = TimeInterval(min(max(network, 1), 600))
+        timeoutLock.unlock()
+        return ok()
     }
 
     @objc(signInWithEmailAndPassword:password:)
@@ -421,9 +448,16 @@ public class DioxusFirebaseAuthHost: NSObject {
             return err("unavailable", "no presentation view controller for Google sign-in")
         }
 
-        return awaitReply { finish in
+        let abandoned = AbandonFlag()
+        return awaitReplyTimed(
+            timeout: interactionTimeoutValue(),
+            onTimeout: { abandoned.set() }
+        ) { finish in
             DispatchQueue.main.async {
                 GIDSignIn.sharedInstance.signIn(withPresenting: presenter, hint: hint) { result, error in
+                    // After a timeout the app already showed the error: do not
+                    // sign anyone in behind it.
+                    if abandoned.isSet { return }
                     if let error = error as NSError? {
                         if error.code == GIDSignInError.canceled.rawValue {
                             finish(err("canceled", error.localizedDescription))
@@ -499,7 +533,24 @@ public class DioxusFirebaseAuthHost: NSObject {
         }
         appleSignInRequestInFlight = true
         appleLock.unlock()
-        return awaitReply { finish in
+
+        let abandoned = AbandonFlag()
+        let box = CoordinatorBox()
+        return awaitReplyTimed(
+            timeout: interactionTimeoutValue(),
+            onTimeout: {
+                abandoned.set()
+                // Free the in-flight flag now, or every retry returns
+                // operation-not-allowed.
+                clearAppleInFlight()
+                DispatchQueue.main.async {
+                    box.coordinator?.cancel()
+                    if appleCoordinator === box.coordinator {
+                        appleCoordinator = nil
+                    }
+                }
+            }
+        ) { finish in
             DispatchQueue.main.async {
                 guard let rawNonce = randomNonceString() else {
                     clearAppleInFlight()
@@ -508,6 +559,9 @@ public class DioxusFirebaseAuthHost: NSObject {
                 }
                 let hashed = sha256(rawNonce)
                 let coordinator = AppleSignInCoordinator { outcome in
+                    // Late callback after a timeout: the timeout already cleaned
+                    // up. Do not touch globals a newer attempt may own.
+                    if abandoned.isSet { return }
                     appleCoordinator = nil
                     switch outcome {
                     case .canceled:
@@ -532,17 +586,18 @@ public class DioxusFirebaseAuthHost: NSObject {
                                 credential,
                                 appleAuthorizationCode: authorizationCode
                             ) { reply in
-                                clearAppleInFlight()
+                                if !abandoned.isSet { clearAppleInFlight() }
                                 finish(reply)
                             }
                             return
                         }
                         applyCredential(credential, link: mode == .link) { reply in
-                            clearAppleInFlight()
+                            if !abandoned.isSet { clearAppleInFlight() }
                             finish(reply)
                         }
                     }
                 }
+                box.coordinator = coordinator
                 appleCoordinator = coordinator
                 coordinator.start(hashedNonce: hashed)
             }
@@ -668,20 +723,45 @@ public class DioxusFirebaseAuthHost: NSObject {
         }
     }
 
+    /// Firebase calls without a sheet: waits up to the network timeout.
     private static func awaitReply(_ body: (@escaping (String) -> Void) -> Void) -> String {
+        awaitReplyTimed(timeout: networkTimeoutValue(), onTimeout: nil, body)
+    }
+
+    /// Waits up to `timeout`, then answers with the wire code `timeout`.
+    /// `onTimeout` runs once, after the wait ended, so a flow can clean up.
+    /// A reply that arrives after the timeout is dropped.
+    private static func awaitReplyTimed(
+        timeout: TimeInterval,
+        onTimeout: (() -> Void)?,
+        _ body: (@escaping (String) -> Void) -> Void
+    ) -> String {
         if Thread.isMainThread {
             return err("native", "Firebase Auth waits must not run on the main thread; use spawn_blocking")
         }
         let semaphore = DispatchSemaphore(value: 0)
+        let lock = NSLock()
         var reply: String?
+        var timedOut = false
         body { value in
+            lock.lock(); defer { lock.unlock() }
+            if timedOut || reply != nil { return }
             reply = value
             semaphore.signal()
         }
-        if semaphore.wait(timeout: .now() + waitTimeout) == .timedOut {
-            return err("native", "timeout")
+        if semaphore.wait(timeout: .now() + timeout) == .timedOut {
+            lock.lock()
+            if let late = reply {
+                lock.unlock()
+                return late
+            }
+            timedOut = true
+            lock.unlock()
+            onTimeout?()
+            return err("timeout", "Auth operation timed out")
         }
-        return reply ?? err("native", "host returned null")
+        lock.lock(); let value = reply; lock.unlock()
+        return value ?? err("native", "host returned null")
     }
 
     private static func ok() -> String { "OK" }
@@ -858,7 +938,7 @@ public class DioxusFirebaseAuthHost: NSObject {
             }
             semaphore.signal()
         }
-        if semaphore.wait(timeout: .now() + waitTimeout) == .timedOut {
+        if semaphore.wait(timeout: .now() + mainThreadTimeout) == .timedOut {
             throw HostError.mainThreadTimeout
         }
         switch result {
@@ -900,6 +980,22 @@ public class DioxusFirebaseAuthHost: NSObject {
     }
 }
 
+// MARK: - Timeout helpers
+
+/// Set once the wait ended with a timeout. Late sheet callbacks check it and
+/// stop, so nobody is signed in behind the error the app already showed.
+private final class AbandonFlag {
+    private let lock = NSLock()
+    private var value = false
+    func set() { lock.lock(); value = true; lock.unlock() }
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+}
+
+/// Lets the timeout handler reach the coordinator created later on the main thread.
+private final class CoordinatorBox {
+    var coordinator: AppleSignInCoordinator?
+}
+
 // MARK: - Apple Sign In coordinator
 //
 // Same shape as FlutterFire `launchAppleSignInRequest`: hashed nonce, email
@@ -915,6 +1011,7 @@ private final class AppleSignInCoordinator: NSObject, ASAuthorizationControllerD
     }
 
     private let completion: (Outcome) -> Void
+    private var controller: ASAuthorizationController?
 
     init(completion: @escaping (Outcome) -> Void) {
         self.completion = completion
@@ -926,9 +1023,18 @@ private final class AppleSignInCoordinator: NSObject, ASAuthorizationControllerD
         request.requestedScopes = [.fullName, .email]
         request.nonce = hashedNonce
         let controller = ASAuthorizationController(authorizationRequests: [request])
+        self.controller = controller
         controller.delegate = self
         controller.presentationContextProvider = self
         controller.performRequests()
+    }
+
+    /// Closes the Apple sheet on iOS 16+. On iOS 15 there is no API for it:
+    /// the retry still works, but the old sheet can stay on screen.
+    func cancel() {
+        if #available(iOS 16.0, *) {
+            controller?.cancel()
+        }
     }
 
     func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor {

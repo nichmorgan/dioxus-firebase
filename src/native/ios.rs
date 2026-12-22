@@ -121,6 +121,21 @@ pub(crate) fn use_auth_emulator(host_name: &str, port: u16) -> Result<(), Fireba
     map_reply(reply, parse_void)
 }
 
+pub(crate) fn set_auth_timeouts(
+    interaction_secs: u64,
+    network_secs: u64,
+) -> Result<(), FirebaseError> {
+    let host = host_class()?;
+    let reply: *mut Object = unsafe {
+        msg_send![
+            host,
+            setAuthTimeoutsWithInteraction: interaction_secs as u32
+            network: network_secs as u32
+        ]
+    };
+    map_reply(reply, parse_void)
+}
+
 pub(crate) fn auth_state_changes() -> Result<(), FirebaseError> {
     let host = host_class()?;
     let callback = dioxus_firebase_auth_state_changed as *const std::os::raw::c_void;
@@ -422,6 +437,10 @@ mod tests {
         ));
         assert!(matches!(
             delete_current_user("apple.com").unwrap_err(),
+            FirebaseError::HostMissing(_)
+        ));
+        assert!(matches!(
+            set_auth_timeouts(120, 30).unwrap_err(),
             FirebaseError::HostMissing(_)
         ));
     }
