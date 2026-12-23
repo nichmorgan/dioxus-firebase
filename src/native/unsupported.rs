@@ -89,3 +89,10 @@ pub(crate) fn reload_current_user() -> Result<Option<User>, FirebaseError> {
 pub(crate) fn delete_current_user(_provider_id: &str) -> Result<(), FirebaseError> {
     Err(FirebaseError::UnsupportedPlatform)
 }
+
+pub(crate) fn set_auth_timeouts(
+    _interaction_secs: u64,
+    _network_secs: u64,
+) -> Result<(), FirebaseError> {
+    Err(FirebaseError::UnsupportedPlatform)
+}

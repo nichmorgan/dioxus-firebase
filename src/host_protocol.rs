@@ -381,6 +381,7 @@ mod tests {
         "operation-not-allowed",
         "A Sign in with Apple request is already in progress."
     )]
+    #[case("timeout", "Auth operation timed out")]
     fn test_parse_error_codes(#[case] expected_code: &str, #[case] expected_msg: &str) {
         let raw = err_reply(expected_code, expected_msg);
         let err = parse_void(&raw).unwrap_err();
